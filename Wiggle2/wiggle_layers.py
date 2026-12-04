@@ -892,9 +892,11 @@ class WIGGLE_OT_LayerAction(bpy.types.Operator):
 # control back so Blender can redraw the viewport, the status bar and
 # the progress bar in the Bake panel. Esc cancels.
 # ============================================================
+import re
 import time
 
 _bake_modal_running = False
+_BAKE_LAYER_NAME = re.compile(r"^Bake( \d+)?$")
 
 
 def bake_running():
@@ -1079,7 +1081,19 @@ class WIGGLE_OT_BakeCombined(ModalBakeMixin, bpy.types.Operator):
     def _bake_prepare(self, context):
         obj   = context.object
         scene = context.scene
+        self._auto_muted = []
+        self._prev_freeze = False
         if not obj or obj.type != 'ARMATURE':
+            self.report({'ERROR'}, "Select the armature first: Bake Result C works on the active object.")
+            return False
+        # A bake taken in these states would contain no physics at all while
+        # still reporting success, so refuse with the reason instead.
+        if not getattr(scene, "wiggle_enable", True):
+            self.report({'ERROR'}, "Wiggle 2 is switched off for this scene (Scene Muted). "
+                                   "Turn it on, then bake.")
+            return False
+        if getattr(obj, "wiggle_mute", False):
+            self.report({'ERROR'}, f"'{obj.name}' is muted. Un-mute the armature, then bake.")
             return False
 
         # Default: bake every bone, so the result is a self-contained action
@@ -1104,6 +1118,18 @@ class WIGGLE_OT_BakeCombined(ModalBakeMixin, bpy.types.Operator):
                 return False
         self._bake_bone_names = names
 
+        if not any(getattr(pb, "wiggle_tail", False)
+                   or (getattr(pb, "wiggle_head", False) and not pb.bone.use_connect)
+                   for pb in obj.pose.bones if not getattr(pb, "wiggle_mute", False)):
+            self.report({'WARNING'}, "No bone has Tail or Head Settings turned on: "
+                                     "the bake will contain only the existing animation.")
+
+        # Freeze (set by every bake) stops the live physics, so a second bake
+        # would copy the first one. Lift it for the duration of the bake.
+        self._prev_freeze = bool(getattr(obj, "wiggle_freeze", False))
+        if self._prev_freeze:
+            obj.wiggle_freeze = False
+
         self._obj_name    = obj.name
         self._start_frame = scene.frame_start
         self._end_frame   = scene.frame_end
@@ -1117,6 +1143,15 @@ class WIGGLE_OT_BakeCombined(ModalBakeMixin, bpy.types.Operator):
         _exit_tweak_mode(obj)
 
         layers = obj.wiggle_layers
+        # With no layers the bake would record no physics (the new Bake layer
+        # would be promoted to Base), so create the Base layer first, exactly
+        # like the + button does.
+        if len(layers) == 0:
+            base = layers.add()
+            base.type = 'BASE'
+            base.name = "Base (Anim)"
+            ensure_layer_linked(obj, base, is_first=True)
+            obj.wiggle_layer_index = 0
         self._orig_layer_index = getattr(obj, "wiggle_layer_index", 0)
         idx = self._orig_layer_index
         selected_layer = layers[idx] if 0 <= idx < len(layers) else None
@@ -1157,6 +1192,19 @@ class WIGGLE_OT_BakeCombined(ModalBakeMixin, bpy.types.Operator):
         self._action_name = target_action.name
         obj.wiggle_layer_index = list(layers).index(active_layer)
 
+        # Earlier results of this operator ("Bake", "Bake 2", ...) would play
+        # under the new capture and the physics would be added on top of
+        # them. Mute them so every bake starts from Base plus live physics.
+        for l in layers:
+            if (l.name != self._layer_name and l.type == 'SIM' and not l.mute
+                    and _BAKE_LAYER_NAME.match(l.name)):
+                self._auto_muted.append(l.name)
+        for nm in self._auto_muted:
+            for l in layers:
+                if l.name == nm:
+                    l.mute = True
+                    break
+
         if getattr(w, "bake_nla", False) and obj.animation_data.action:
             old_action = obj.animation_data.action
             track = obj.animation_data.nla_tracks.new()
@@ -1177,11 +1225,23 @@ class WIGGLE_OT_BakeCombined(ModalBakeMixin, bpy.types.Operator):
 
         steps = []
         self._has_preroll = getattr(w, "preroll", 0) > 0
+        # Always bypass the disk cache while baking: a stale cache would be
+        # baked exactly as it was saved, ignoring the current settings.
         try:
             from . import wiggle_2 as _w2
-            _w2._BAKE_NO_CACHE = self._has_preroll
+            _w2._BAKE_NO_CACHE = True
         except Exception:
             pass
+        # Start from a clean physics state, the same as HARD RESET at the
+        # first bake frame. Otherwise motion left over from earlier playback
+        # or a previous bake carries into the new bake.
+        first_frame = (self._start_frame - max(1, w.preroll)) if self._has_preroll else self._start_frame
+        try:
+            from . import wiggle_2 as _w2
+            scene.frame_set(first_frame)
+            _w2.hard_reset_scene(scene)
+        except Exception as e:
+            print(f"Wiggle2: clean start before bake failed ({e})")
         if self._has_preroll:
             preroll_start = self._start_frame - max(1, w.preroll)
             steps += [('PREROLL', f) for f in range(preroll_start, self._start_frame)]
@@ -1328,8 +1388,12 @@ class WIGGLE_OT_BakeCombined(ModalBakeMixin, bpy.types.Operator):
             sync_layers(obj)
         what = (f"{len(self._bake_bone_names)} physics bones (Smart Bake)"
                 if self._smart else "all bones")
+        note = ""
+        if self._auto_muted:
+            note = f" Earlier bake layer muted: {', '.join(self._auto_muted)}."
         self.report({'INFO'}, f"Bake Complete into '{self._action_name}' ({what}): "
-                              f"{self._start_frame}~{self._end_frame}")
+                              f"{self._start_frame}~{self._end_frame}. "
+                              f"Freeze is on, so the baked layer plays.{note}")
         return {'FINISHED'}
 
     def _bake_abort(self, context):
@@ -1347,7 +1411,14 @@ class WIGGLE_OT_BakeCombined(ModalBakeMixin, bpy.types.Operator):
                 # normal NLA playback setup.
                 obj.animation_data.action = None
                 self._restore_track_mute(obj)
+                obj.wiggle_freeze = True
             else:
+                obj.wiggle_freeze = self._prev_freeze
+                for nm in self._auto_muted:
+                    for l in obj.wiggle_layers:
+                        if l.name == nm:
+                            l.mute = False
+                            break
                 ad = obj.animation_data
                 if self._created_prev_track_name:
                     tr = ad.nla_tracks.get(self._created_prev_track_name)

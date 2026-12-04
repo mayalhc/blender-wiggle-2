@@ -203,9 +203,9 @@ _LAST_OB_ROT = {}
 _AUTO_VALID = {}
 _AUTO_IDLE = set()
 
-# True while a bake with Preroll runs: the disk cache is bypassed (no load,
-# no save), because cached frames come from playback without preroll and
-# would replace the warmed-up simulation.
+# True while Bake Result C runs: the disk cache is bypassed (no load, no
+# save), so the bake always reflects the current settings instead of
+# replaying a stale cache or replacing the warmed-up Preroll simulation.
 _BAKE_NO_CACHE = False
 
 
@@ -1739,6 +1739,42 @@ class WiggleCopy(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def hard_reset_scene(scene):
+    """Reset the physics state of every wiggle bone in the scene (what the
+    HARD RESET button does). Also used to give Bake Result C a clean start."""
+    # Bug fix: scene.wiggle.reset is a plain saved BoolProperty, and
+    # wiggle_post()'s very first check is "if w.reset: return" - it
+    # unconditionally disables ALL physics for this scene. If
+    # reset_bones_batch() (or the lookup loop around it) ever threw - e.g. a
+    # stale bone reference after deleting a bone/armature, a malformed list
+    # entry - reset used to stay True forever, and since it's saved with the
+    # file, simulation was dead on every future load. try/finally guarantees
+    # reset ends up False, and each object's reset is individually guarded
+    # so one bad entry can't abort the rest.
+    scene.wiggle.reset = True
+    try:
+        # Gather every bone in the scene and reset them all in one
+        # batch (calling view_layer.update() per bone would get very
+        # slow on rigs with many bones - reset_bones_batch only
+        # updates once for the whole set).
+        for wo in scene.wiggle.list:
+            ob = scene.objects.get(wo.name)
+            if not ob:
+                continue
+            try:
+                bones = [ob.pose.bones.get(wb.name) for wb in wo.list]
+                reset_bones_batch(bones)
+            except Exception as e:
+                print(f"Wiggle2: reset failed for '{ob.name}'({e})")
+
+        # Pin the last-computed frame to the current one so the handler doesn't re-track it.
+        scene.wiggle.lastframe = scene.frame_current
+        _AUTO_VALID[scene.name] = _baseline_valid(scene, scene.frame_current)
+        _AUTO_IDLE.clear()
+    finally:
+        scene.wiggle.reset = False
+
+
 # START OF REVISION #
 class WiggleReset(bpy.types.Operator):
     bl_idname = "wiggle.reset"
@@ -1750,43 +1786,7 @@ class WiggleReset(bpy.types.Operator):
         return context.scene.wiggle_enable and context.mode in ['OBJECT', 'POSE']
 
     def execute(self, context):
-        # Bug fix: scene.wiggle.reset is a plain saved BoolProperty, and
-        # wiggle_post()'s very first check is "if w.reset: return" - it
-        # unconditionally disables ALL physics for this scene. This used
-        # to set reset=True, then reset=False only at the very end with
-        # no try/finally in between. If reset_bones_batch() (or the
-        # lookup loop around it) ever threw - e.g. a stale bone
-        # reference after deleting a bone/armature, a malformed list
-        # entry - the operator aborted partway through and reset stayed
-        # True forever. Since it's saved with the file, this could
-        # permanently disable simulation on every future load of that
-        # file, with no visible indicator anywhere the flag is even
-        # exposed in the UI. Wrapped in try/finally so reset is
-        # guaranteed to end up False regardless of what happens, and
-        # each object's reset is now individually guarded so one bad
-        # entry can't abort the rest.
-        context.scene.wiggle.reset = True
-        try:
-            # Gather every bone in the scene and reset them all in one
-            # batch (calling view_layer.update() per bone would get very
-            # slow on rigs with many bones - reset_bones_batch only
-            # updates once for the whole set).
-            for wo in context.scene.wiggle.list:
-                ob = context.scene.objects.get(wo.name)
-                if not ob:
-                    continue
-                try:
-                    bones = [ob.pose.bones.get(wb.name) for wb in wo.list]
-                    reset_bones_batch(bones)
-                except Exception as e:
-                    print(f"Wiggle2: reset failed for '{ob.name}'({e})")
-
-            # Pin the last-computed frame to the current one so the handler doesn't re-track it.
-            context.scene.wiggle.lastframe = context.scene.frame_current
-            _AUTO_VALID[context.scene.name] = _baseline_valid(context.scene, context.scene.frame_current)
-            _AUTO_IDLE.clear()
-        finally:
-            context.scene.wiggle.reset = False
+        hard_reset_scene(context.scene)
 
         # Force a viewport redraw.
         if context.screen:
